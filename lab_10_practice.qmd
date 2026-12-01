@@ -63,6 +63,54 @@ map_reduce_chunked <- function(file, map_op, reduce_op, chunk_size = 1000) {
 
 ::: {.solution}
 
+The standard deviation is different from a quantile, because it can be built from summaries that do combine exactly.
+The variance of $n$ values is
+$$
+s^2 = \frac{1}{n - 1}\left(\sum_i x_i^2 - \frac{\left(\sum_i x_i\right)^2}{n}\right),
+$$
+so for each group, the map step only needs to return the sum of the values, the sum of their squares, and the count.
+All three can be added up across chunks, exactly as the sums and counts were for the mean.
+
+```{r}
+#| message: false
+map_group_sd <- function(chunk, pos) {
+    list(
+        chunk |>
+            group_by(group) |>
+            summarise(
+                value_sum = sum(value),
+                value_sq_sum = sum(value^2),
+                value_count = n(),
+                .groups = "drop"
+            )
+    )
+}
+
+reduce_group_sd <- function(cur, new) {
+    bind_rows(cur, new) |>
+        summarise(
+            value_sum = sum(value_sum),
+            value_sq_sum = sum(value_sq_sum),
+            value_count = sum(value_count),
+            .by = group
+        )
+}
+
+sd_result <- map_reduce_chunked(file_path, map_group_sd, reduce_group_sd) |>
+    mutate(
+        variance = (value_sq_sum - value_sum^2 / value_count) / (value_count - 1),
+        sd = sqrt(variance)
+    ) |>
+    select(group, sd) |>
+    arrange(group)
+sd_result
+
+# validate with the full dataset
+full_data |> group_by(group) |> summarise(sd = sd(value))
+```
+
+The two agree.
+(This formula can lose accuracy when the values are very large compared with their spread, because it subtracts two big numbers that are almost equal; it is fine for data like these.)
 :::
 
 ### Task 2: DuckDB with `duckplyr`
@@ -87,7 +135,47 @@ data |> summarize(value_sum=sum(value))
 - [ ] **Extension:** Set `n` to `3000000L` in the set-up code above and run it again, then repeat the `prudence` experiment on the larger file. What changes?
 
 ::: {.solution}
+This query is fine because it can be done in a single sweep.
 
+```{r}
+data |> filter(group == "A") |> summarise(value_sum = sum(value))
+```
+
+However, `duckplyr` refuses to run the `group_by()` version, because it would have to load the whole dataset into `R` to do so:
+
+```{r}
+#| error: true
+data |> group_by(group) |> summarise(value_sum = sum(value))
+```
+
+The error message suggests the fix: `summarise()` has a `.by` argument, which gives the same result as `group_by()` followed by `summarise()`, but which DuckDB *can* run.
+
+```{r}
+data |> summarise(value_sum = sum(value), .by = group)
+```
+
+The data stay in DuckDB, which reads through the file once, and only the four-row result comes back to `R`.
+
+The other route is to change `prudence`, which controls how willing `duckplyr` is to fall back on ordinary `dplyr`, and so to load the data into `R`'s memory.
+With `"lavish"` the grouped query runs, because `duckplyr` simply loads the whole dataset into memory, and then uses `dplyr`:
+
+```{r}
+data_lavish <- read_csv_duckdb(file_path, prudence = "lavish")
+data_lavish |> group_by(group) |> summarise(value_sum = sum(value))
+```
+
+The downside is that this is exactly the problem we were trying to avoid: for a file too big for memory, the query would fail or crash `R`.
+The default, `"thrifty"`, is a middle ground: it only loads data into memory if they are small (fewer than a million cells).
+It happens to work here, because our file has only 100,000 rows of four columns, but it would give the same error as `"stingy"` on a genuinely large file.
+So the setting that "works" is only safe when the data are small enough that we didn't need DuckDB in the first place.
+
+Compared to `read_csv_chunked`, `.by` gives the same answer with no work on our part: we don't have to write the map and reduce steps, or work out which summaries (sums and counts) can be combined.
+The cost is that it only works for the operations that DuckDB supports, whereas the chunked approach lets us run any `R` code on each chunk.
+
+For the `prudence` experiment, the default `prudence = "thrifty"` now gives the same error as `"stingy"` for the grouped query, because the table is too big for `duckplyr` to be willing to load into memory.
+The query `summarise(value_sum = sum(value), .by = group)` still works.
+Only `prudence = "lavish"` would let `group_by()` through, by loading the whole file into memory.
+So the choice of `prudence` that "worked" on the small file was working only because the data were small.
 :::
 
 ### Task 3: DuckDB with `dbplyr`
@@ -96,4 +184,36 @@ data |> summarize(value_sum=sum(value))
 
 ::: {.solution}
 
+We connect to a temporary DuckDB database, and `duckdb::tbl_file()` gives a lazy table that reads directly from the CSV file, without loading it into `R`.
+
+```{r}
+#| message: false
+library(DBI)
+library(dbplyr)
+
+con <- dbConnect(duckdb::duckdb())
+data_db <- duckdb::tbl_file(con, file_path)
+
+query <- data_db |>
+    group_by(group) |>
+    summarise(value_sum = sum(value, na.rm = TRUE), .groups = "drop")
+
+show_query(query)
+```
+
+The `FROM` clause names the CSV file itself, rather than a table in the database.
+Running the query gives the same sums as before:
+
+```{r}
+query |> collect()
+```
+
+```{r}
+dbDisconnect(con)
+```
+
+The grouped query works because `dbplyr` never runs `group_by()` in `R`.
+It translates the whole pipeline into one SQL query, with a `GROUP BY` clause, and sends it to DuckDB, which reads through the file and returns only the four-row result.
+`duckplyr` instead tries to run each step itself, and when it meets a step it can't run inside DuckDB (as with `group_by()`), it has to decide whether to load the data into `R`'s memory, which is what `prudence` controls.
+With `dbplyr`, there is no such decision to make: we have chosen to work in the database, so the query has to be one that SQL can express.
 :::
